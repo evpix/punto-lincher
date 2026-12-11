@@ -70,7 +70,7 @@ sh uninstall.sh               # удаление
 | --- | --- |
 | Пункт меню приложений | `~/.local/share/applications/punto-lincher.desktop` |
 | Автозапуск сессии | `~/.config/autostart/punto-lincher.desktop` |
-| Иконка (клетка меню и трея) | `~/.local/share/icons/hicolor/scalable/apps/punto-lincher.svg` |
+| Иконка (клетка меню и трея) | `~/.local/share/icons/punto-lincher.png` |
 | Бинарник | `~/.local/bin/punto-lincher` |
 
 Один и тот же desktop-файл работает в обоих местах: в меню он даёт запуск
@@ -117,7 +117,7 @@ lock-файл). Повторный запуск выводит подсказк�
   направления (3 юнит-теста);
 - `dist/punto-lincher.desktop` — desktop-файл для меню приложений
   (`.local/share/applications/`) и автозапуска (`.config/autostart/`);
-- `dist/punto-lincher.svg` — иконка приложения;
+- `dist/punto-lincher.png` — иконка приложения;
 - `dist/install.sh` / `dist/uninstall.sh` — установка/удаление
   пользовательских файлов (меню, автозапуск, иконка, бинарник).
 

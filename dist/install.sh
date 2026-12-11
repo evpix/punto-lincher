@@ -13,7 +13,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN_SRC="$HERE/../target/release/$NAME"
 [ -x "$BIN_SRC" ] || BIN_SRC="$HERE/$NAME"
 DESKTOP_SRC="$HERE/$NAME.desktop"
-ICON_SRC="$HERE/$NAME.svg"
+ICON_SRC="$HERE/$NAME.png"
 
 if [ ! -x "$BIN_SRC" ]; then
     echo "ошибка: бинарник $NAME не найден ни в target/release, ни рядом со скриптом" >&2
