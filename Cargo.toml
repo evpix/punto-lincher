@@ -1,0 +1,17 @@
+[package]
+name = "punto-lincher"
+version = "1.0.0"
+edition = "2021"
+description = "Background X11 layout switcher for selected text (Win+Z) with tray icon"
+
+[dependencies]
+x11rb = { version = "0.13", features = ["xkb", "xtest"] }
+ksni = { version = "0.3", features = ["blocking"] }
+notify-rust = "4"
+libc = "0.2"
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"
+panic = "abort"

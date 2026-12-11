@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Punto Lincher
+GenericName=Layout Switcher
+Comment=Смена раскладки выделенного текста (EN ↔ RU) по Win+Z
+Exec=punto-lincher
+TryExec=punto-lincher
+Icon=punto-lincher
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=layout;keyboard;switch;translit;x11;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
