@@ -4,7 +4,12 @@
 //!  * работает как демон в фоне (двойной fork);
 //!  * tray-иконка с кнопкой «Выключить» (ksni / StatusNotifierItem);
 //!  * полноценный X.org (X11) через x11rb: XKB, XTEST, XSelection;
-//!  * смена раскладки выделенного текста по Win+Z в любой программе.
+//!  * смена раскладки выделенного текста по Win+Z в любой программе;
+//!  * мгновенный отказ от активного grab'а после хоткея — встроенные
+//!    редакторы Qt/GTK (инлайн-переименование в Krusader, делегаты
+//!    QAbstractItemView и т.п.) не закрываются, замена происходит;
+//!  * терминальные эмуляторы (Konsole/xterm/GNOME Terminal/…):
+//!    выделение заменяется Backspace×N вместо Delete.
 
 mod tray;
 mod translate;
@@ -20,6 +25,11 @@ use x11::X11Ctx;
 
 /// Задержка перед чтением выделения после отпускания модификаторов.
 const INITIAL_DELAY: Duration = Duration::from_millis(200);
+/// Защита от автоповтора Win+Z: не чаще, чем раз в 400 мс.
+const HOTKEY_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Максимум Backspace-ов за один раз в терминале (защита от гигантских
+/// выделений: readline всё равно не удалит больше текущей строки ввода).
+const MAX_BACKSPACES: usize = 4096;
 /// Таймаут уведомления, мс.
 const NOTIFY_TIMEOUT: u32 = 3000;
 
@@ -106,13 +116,30 @@ fn tray_icon_name() -> Option<String> {
 }
 
 /// Одна итерация «смены раскладки выделенного текста».
-fn switch_selected(ctx: &X11Ctx) {
+///
+/// `in_terminal` — фокус в терминальном эмуляторе: там выделение нельзя
+/// «заменить» клавишей Delete (pty/readline не знают про выделение),
+/// вместо этого удаляем столько же символов Backspace-ами перед курсором.
+fn switch_selected(ctx: &X11Ctx, in_terminal: bool) {
     // sleep 0.2 (INITIAL_DELAY) — дать X «устаканиться» после хоткея
     std::thread::sleep(INITIAL_DELAY);
 
     // release_modifiers — отпустить Shift/Ctrl/Alt/Super/CapsLock
     if let Err(e) = ctx.release_modifiers() {
         log_line(&format!("release_modifiers: {e}"));
+    }
+
+    if in_terminal {
+        // В терминале мы намеренно держали активный grab всё INITIAL_DELAY
+        // (фокус-мерцание терминалу не страшно, а grab экранирует
+        // автоповторы хоткея от readline). Теперь снимаем его и глушим
+        // автоповтор Z, чтобы повторы не напечатались в терминале.
+        if let Err(e) = ctx.ungrab_keyboard() {
+            log_line(&format!("ungrab_keyboard: {e}"));
+        }
+        if let Err(e) = ctx.release_key_z() {
+            log_line(&format!("release_key_z: {e}"));
+        }
     }
 
     // взять PRIMARY-выделение
@@ -137,9 +164,18 @@ fn switch_selected(ctx: &X11Ctx) {
     // Транслитерация
     let (converted, direction) = translate::convert(&selected);
 
-    // Удалить выделенный текст (Delete с очисткой модификаторов)
-    if let Err(e) = ctx.press_delete() {
-        log_line(&format!("press_delete: {e}"));
+    if in_terminal {
+        // Терминал: удалить char_count символов ПЕРЕД курсором
+        // (выделение обычно — хвост текущего ввода) и ввести новый текст.
+        let n = char_count.min(MAX_BACKSPACES);
+        if let Err(e) = ctx.press_backspaces(n) {
+            log_line(&format!("press_backspaces: {e}"));
+        }
+    } else {
+        // GUI: удалить выделенный текст (Delete с очисткой модификаторов)
+        if let Err(e) = ctx.press_delete() {
+            log_line(&format!("press_delete: {e}"));
+        }
     }
     std::thread::sleep(Duration::from_millis(50));
 
@@ -237,6 +273,8 @@ fn main() {
 
     // Основной цикл: события X11 (KeyPress от grab) + команды трея
     let conn = ctx.raw_conn();
+    // момент последнего срабатывания хоткея (анти-автоповтор)
+    let mut last_hotkey: Option<std::time::Instant> = None;
     loop {
         // 1) команды трея (неблокирующе)
         while let Ok(cmd) = tray_rx.try_recv() {
@@ -249,7 +287,8 @@ fn main() {
                 }
                 tray::TrayCmd::Activate => {
                     log_line("трей: Activate — переключаем выделение");
-                    switch_selected(&ctx);
+                    let in_terminal = ctx.is_terminal_focused().unwrap_or(false);
+                    switch_selected(&ctx, in_terminal);
                 }
                 tray::TrayCmd::About => {
                     notify(
@@ -265,13 +304,53 @@ fn main() {
         match conn.poll_for_event() {
             Ok(Some(x11rb::protocol::Event::KeyPress(kp))) => {
                 if kp.detail == ctx.key_z() {
-                    switch_selected(&ctx);
+                    let now = std::time::Instant::now();
+                    let fresh = last_hotkey
+                        .map_or(true, |t| now.duration_since(t) > HOTKEY_DEBOUNCE);
+                    if fresh {
+                        last_hotkey = Some(now);
+
+                        // Где сейчас ввод: терминал или GUI-приложение?
+                        let in_terminal = ctx.is_terminal_focused().unwrap_or_else(|e| {
+                            log_line(&format!("is_terminal_focused: {e}"));
+                            false
+                        });
+
+                        if !in_terminal {
+                            // КРИТИЧНО для встроенных редакторов Qt/GTK (например,
+                            // переименование в Krusader): пассивный grab при
+                            // срабатывании создаёт активный grab, X отбирает
+                            // фокус у приложения (FocusOut NotifyGrab), и если
+                            // он висит дольше 100 мс — Qt доставляет потерю
+                            // фокуса виджетам, редактор закрывается и замены
+                            // не происходит. Снимаем grab НЕМЕДЛЕННО — тогда
+                            // FocusIn(NotifyUngrab) успевает вернуться в
+                            // пределах 100 мс (QXcbConnection::focusInDelay)
+                            // и приложение ничего не замечает.
+                            if let Err(e) = ctx.ungrab_keyboard() {
+                                log_line(&format!("ungrab_keyboard: {e}"));
+                            }
+                            // погасить автоповтор Z, пока клавишу держат
+                            let _ = ctx.release_key_z();
+                        }
+                        // В терминале, наоборот, держим grab до конца
+                        // INITIAL_DELAY: терминалу FocusOut не страшен,
+                        // а grab экранирует автоповторы хоткея от readline.
+
+                        switch_selected(&ctx, in_terminal);
+
+                        // выбросить из очереди автоповторы Z и прочие
+                        // события, проглоченные grab'ом во время обработки
+                        while conn.poll_for_event().ok().flatten().is_some() {}
+                    }
                 }
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                // событий нет — подремлем, чтобы не грузить CPU
-                std::thread::sleep(Duration::from_millis(50));
+                // событий нет — подремлем, чтобы не грузить CPU.
+                // Интервал короткий: KeyPress надо обработать мгновенно,
+                // чтобы успеть снять grab в 100-мс окно Qt (см. выше).
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
                 log_line(&format!("ошибка чтения событий X11: {e} — выход"));

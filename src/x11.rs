@@ -17,6 +17,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 mod syms {
     pub const Z: u32 = 0x007a; // 'z'
     pub const DELETE: u32 = 0xffff;
+    pub const BACKSPACE: u32 = 0xff08;
     pub const SHIFT_L: u32 = 0xffe1;
     pub const SHIFT_R: u32 = 0xffe2;
     pub const CTRL_L: u32 = 0xffe3;
@@ -33,6 +34,7 @@ mod syms {
 struct Keys {
     z: u8,
     delete: u8,
+    backspace: u8,
     shift_l: u8,
     shift_r: u8,
     ctrl_l: u8,
@@ -76,6 +78,8 @@ pub struct X11Ctx {
 struct Atoms {
     primary: u32,
     utf8_string: u32,
+    wm_class: u32,
+    net_active_window: u32,
 }
 
 #[derive(Debug)]
@@ -116,6 +120,32 @@ impl From<x11rb::errors::ConnectionError> for X11Error {
 }
 
 pub type Result<T> = std::result::Result<T, X11Error>;
+
+/// Известные классы терминальных эмуляторов (WM_CLASS, нижний регистр).
+/// Дополнительно любой класс, содержащий «term», тоже считается терминалом
+/// (xterm-256color, терминалы на VTE и т.п.); свой список можно добавить
+/// через переменную окружения PUNTO_LINCHER_TERM_CLASSES="foo,bar".
+const TERM_CLASSES: &[&str] = &[
+    "konsole", "org.kde.konsole", "xterm", "uxterm", "gnome-terminal",
+    "gnome-terminal-server", "kgx", "mate-terminal", "xfce4-terminal", "qterminal",
+    "lxterminal", "terminator", "tilix", "alacritty", "kitty", "wezterm", "urxvt",
+    "rxvt", "mrxvt", "mlterm", "st", "st-256color", "yakuake", "guake", "tilda",
+    "sakura", "terminology", "termit", "roxterm", "deepin-terminal",
+    "io.elementary.terminal", "pantheon-terminal", "hyper", "contour",
+    "cool-retro-term", "termite", "kterm", "foot", "footclient", "rio",
+];
+
+/// Похоже ли «instance\0class\0» на терминальный эмулятор.
+fn wm_class_is_terminal(wm_class: &str, extra: &[String]) -> bool {
+    wm_class
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .any(|part| {
+            TERM_CLASSES.contains(&part)
+                || part.contains("term")
+                || extra.iter().any(|e| e == part)
+        })
+}
 
 fn atom(conn: &impl Connection, name: &str) -> Result<u32> {
     Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
@@ -158,12 +188,15 @@ impl X11Ctx {
         let atoms = Atoms {
             primary: atom(&conn, "PRIMARY")?,
             utf8_string: atom(&conn, "UTF8_STRING")?,
+            wm_class: atom(&conn, "WM_CLASS")?,
+            net_active_window: atom(&conn, "_NET_ACTIVE_WINDOW")?,
         };
 
         // keycode-ы служебных клавиш — динамически по keysym
         let keys = Keys {
             z: find_keycode(&conn, syms::Z)?,
             delete: find_keycode(&conn, syms::DELETE)?,
+            backspace: find_keycode(&conn, syms::BACKSPACE)?,
             shift_l: find_keycode(&conn, syms::SHIFT_L)?,
             shift_r: find_keycode(&conn, syms::SHIFT_R)?,
             ctrl_l: find_keycode(&conn, syms::CTRL_L)?,
@@ -248,6 +281,116 @@ impl X11Ctx {
         Ok(())
     }
 
+    /// Немедленно снять активный захват клавиатуры (XUngrabKeyboard).
+    ///
+    /// Passive grab (grab_key) при срабатывании создаёт АКТИВНЫЙ grab:
+    /// пока он висит, X считает фокусом окно-граббер (root), а сфокусированное
+    /// приложение получает FocusOut(mode=NotifyGrab). Qt доставляет потерю
+    /// фокуса виджетам, если FocusIn(NotifyUngrab) не вернулся за 100 мс
+    /// (QXcbConnection::focusInDelay = 100) — из-за этого закрываются
+    /// встроенные редакторы: инлайн-переименование в Krusader (редактор
+    /// QAbstractItemView закрывается по FocusOut), поля в Qt/GTK.
+    /// Снимаем grab мгновенно при получении KeyPress, чтобы фокус-мерцание
+    /// уложилось в эти 100 мс и приложение ничего не заметило.
+    pub fn ungrab_keyboard(&self) -> Result<()> {
+        self.conn
+            .ungrab_keyboard(x11rb::CURRENT_TIME)?
+            .check()?;
+        Ok(())
+    }
+
+    /// Отпустить клавишу Z (XTEST): гасит автоповтор, пока хоткей
+    /// физически удерживают, чтобы повторы не ушли в приложение.
+    pub fn release_key_z(&self) -> Result<()> {
+        self.key_up(self.keys.z)
+    }
+
+    /// Окно, где сейчас идёт ввод: _NET_ACTIVE_WINDOW (ведёт WM),
+    /// иначе GetInputFocus с подъёмом до окна, у которого есть WM_CLASS.
+    fn focus_toplevel(&self) -> Result<Option<xproto::Window>> {
+        // 1) EWMH-путь — надёжен и не зависит от нашего активного grab'а
+        //    (во время grab'а GetInputFocus может вернуть окно-grab'а).
+        let reply = self.conn.get_property(
+            false,
+            self.root,
+            self.atoms.net_active_window,
+            xproto::AtomEnum::ANY,
+            0,
+            1,
+        )?;
+        let reply = reply.reply()?;
+        if reply.value_len > 0 && reply.value.len() >= 4 {
+            let w = u32::from_le_bytes([reply.value[0], reply.value[1], reply.value[2], reply.value[3]]);
+            if w > 1 {
+                return Ok(Some(w));
+            }
+        }
+
+        // 2) Fallback: текущий фокус ввода (WM нет / не EWMH)
+        let focus = self.conn.get_input_focus()?.reply()?.focus;
+        if focus <= 1 || focus == x11rb::NONE || focus == self.root {
+            return Ok(None);
+        }
+        // подняться до клиента верхнего уровня (WM_CLASS есть только у toplevel)
+        let mut cur = focus;
+        for _ in 0..32 {
+            let prop = self.conn.get_property(
+                false,
+                cur,
+                self.atoms.wm_class,
+                xproto::AtomEnum::ANY,
+                0,
+                512,
+            )?;
+            if prop.reply()?.value_len > 0 {
+                return Ok(Some(cur));
+            }
+            let tree = self.conn.query_tree(cur)?.reply()?;
+            if tree.parent == x11rb::NONE || tree.parent == tree.root {
+                return Ok(None);
+            }
+            cur = tree.parent;
+        }
+        Ok(None)
+    }
+
+    /// WM_CLASS активного окна («instance\0class\0», нижний регистр),
+    /// либо None, если окно/класс определить не удалось.
+    pub fn active_window_class(&self) -> Result<Option<String>> {
+        let Some(win) = self.focus_toplevel()? else {
+            return Ok(None);
+        };
+        let prop = self.conn.get_property(
+            false,
+            win,
+            self.atoms.wm_class,
+            xproto::AtomEnum::ANY,
+            0,
+            512,
+        )?;
+        let reply = prop.reply()?;
+        if reply.value_len == 0 {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&reply.value).to_lowercase()))
+    }
+
+    /// Похоже ли активное окно на терминальный эмулятор (по WM_CLASS)?
+    /// В терминале выделение нельзя заменить клавишей Delete —
+    /// readline/pty про выделение не знают, нужен Backspace×N.
+    pub fn is_terminal_focused(&self) -> Result<bool> {
+        let Some(class) = self.active_window_class()? else {
+            return Ok(false);
+        };
+        let extra: Vec<String> = std::env::var("PUNTO_LINCHER_TERM_CLASSES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Ok(wm_class_is_terminal(&class, &extra))
+    }
+
     /// Отпустить все модификаторы (Shift/Ctrl/Alt/Super/CapsLock).
     pub fn release_modifiers(&self) -> Result<()> {
         for kc in [
@@ -292,6 +435,24 @@ impl X11Ctx {
         self.release_modifiers()?;
         self.key_down(self.keys.delete)?;
         self.key_up(self.keys.delete)
+    }
+
+    /// Нажать Backspace n раз — удаление выделенного текста в терминале.
+    ///
+    /// Терминал получает ввод через pty и не знает про выделение:
+    /// Delete уйдёт readline как «удалить символ под курсором», и новый
+    /// текст допечатается ПОВЕРХ старого. Вместо этого удаляем n символов
+    /// перед курсором (n = длина выделения; подразумевается, что выделен
+    /// «хвост» текущего ввода — типичный случай исправления только что
+    /// набранного слова) и затем вводим перекодированный текст.
+    pub fn press_backspaces(&self, times: usize) -> Result<()> {
+        self.release_modifiers()?;
+        for _ in 0..times {
+            self.key_down(self.keys.backspace)?;
+            self.key_up(self.keys.backspace)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
 
     /// Ввести текст посимвольно через XTEST по схеме REMAP (как xdotool):
@@ -497,6 +658,32 @@ mod tests {
         assert_eq!(f('я'), 0x0100_044F);
         assert_eq!(f('a'), 0x61); // латиница < 0x100 — как есть
         assert_eq!(f('!'), 0x21);
+    }
+
+    #[test]
+    fn terminal_class_detect() {
+        use super::wm_class_is_terminal;
+        let no_extra: Vec<String> = Vec::new();
+        // терминалы: точные имена, «term»-подобные, instance+class
+        assert!(wm_class_is_terminal("konsole\0org.kde.konsole\0", &no_extra));
+        assert!(wm_class_is_terminal("xterm\0xterm\0", &no_extra));
+        assert!(wm_class_is_terminal("gnome-terminal\0gnome-terminal-server\0", &no_extra));
+        assert!(wm_class_is_terminal("alacritty\0alacritty\0", &no_extra));
+        assert!(wm_class_is_terminal("kitty\0kitty\0", &no_extra));
+        assert!(wm_class_is_terminal("urxvt\0urxvt\0", &no_extra));
+        assert!(wm_class_is_terminal("yakuake\0yakuake\0", &no_extra));
+        assert!(wm_class_is_terminal("st-256color\0st\0", &no_extra));
+        assert!(wm_class_is_terminal("xterm\0xterm-256color\0", &no_extra));
+        // НЕ терминалы
+        assert!(!wm_class_is_terminal("krusader\0krusader\0", &no_extra));
+        assert!(!wm_class_is_terminal("dolphin\0dolphin\0", &no_extra));
+        assert!(!wm_class_is_terminal("firefox\0firefox\0", &no_extra));
+        assert!(!wm_class_is_terminal("code\0code\0", &no_extra));
+        assert!(!wm_class_is_terminal("\0\0", &no_extra));
+        // дополнительный список из окружения
+        let extra = vec!["my-cool-shell".to_string()];
+        assert!(wm_class_is_terminal("my-cool-shell\0my-cool-shell\0", &extra));
+        assert!(!wm_class_is_terminal("my-cool-shell\0my-cool-shell\0", &no_extra));
     }
 }
 
